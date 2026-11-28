@@ -1,3 +1,11 @@
+// =====================================================================
+// โปรเจค (Cloudflare Worker): dream-ai
+// ใช้กับ: ทำนายฝันบน khaohit.com (ปลั๊กอิน ข่าวฮิต สายมู) + ปลั๊กอิน Dream AI ทุกเว็บ — ตอบ JSON, เรียก /api/dream, ใช้ DAI_SECRET
+// ลิงก์ Worker: https://dream-ai.<ชื่อบัญชี>.workers.dev  (ดูได้ที่ หลังบ้าน khaohit → ข่าวฮิต สายมู → ลิงก์ Worker)
+// ไฟล์นี้ใน GitHub ต้องชื่อ: worker.js  (ตาม main = "worker.js" ใน wrangler.toml)
+// KV binding: DREAM_KV
+// =====================================================================
+
 // ===============================
 // ทำนายฝัน เลขเด็ด — Cloudflare Worker
 //  GET /              → หน้าเว็บ
@@ -37,6 +45,7 @@ export default {
     }
 
     if (url.pathname === "/api/dream") return handleDream(request, env, url);
+    if (url.pathname === "/debug") return handleDebug(request, env, url);
 
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(renderPage(), {
@@ -95,13 +104,7 @@ async function handleDream(request, env, url) {
     const cached = await env.DREAM_KV.get(key, "json");
     if (cached) return json({ ...cached, cached: true }, 200, request, url);
 
-    const model = env.GEMINI_MODEL || CONFIG.defaultModel;
-    const res = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_KEY },
-        body: JSON.stringify({
+    const body = JSON.stringify({
           contents: [{ parts: [{ text: buildPrompt(dream) }] }],
           generationConfig: {
             temperature: 0.7,
@@ -123,24 +126,130 @@ async function handleDream(request, env, url) {
               required: ["title", "omen", "summary", "work", "money", "love", "advice", "main", "secondary", "pairs"],
             },
           },
-        }),
-      }
-    );
+        });
 
-    if (!res.ok) return json({ error: "ระบบทำนายไม่ว่างชั่วคราว ลองใหม่อีกครั้ง" }, 502, request, url);
+    // เพิ่งพังทุกรุ่นไม่ถึง 1 นาที → ไม่ยิงซ้ำ
+    if (await env.DREAM_KV.get("gemini-fail-lock")) {
+      return json({ error: "ระบบทำนายไม่ว่างชั่วคราว ลองใหม่อีกครั้ง" }, 502, request, url);
+    }
 
-    const data = await res.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-    const result = sanitize(raw, dream);
+    const result = await callGemini(body, dream, env, request);
 
     // ไม่แคชผลที่เสีย
-    if (!result) return json({ error: "ทำนายไม่สำเร็จ ลองพิมพ์ความฝันให้ชัดขึ้น" }, 502, request, url);
+    if (!result) {
+      console.log("GEMINI_ALL_FAILED", request.cf?.colo, dream);
+      await env.DREAM_KV.put("gemini-fail-lock", "1", { expirationTtl: 60 }).catch(() => {});
+      return json({ error: "ระบบทำนายไม่ว่างชั่วคราว ลองใหม่อีกครั้ง" }, 502, request, url);
+    }
 
     await env.DREAM_KV.put(key, JSON.stringify(result));
     return json(result, 200, request, url);
   } catch (e) {
+    console.log("DREAM_EXC", String(e));
     return json({ error: "เกิดข้อผิดพลาด ลองใหม่อีกครั้ง" }, 500, request, url);
   }
+}
+
+// ---------- Gemini + โมเดลสำรอง ----------
+const FALLBACK_MODELS = [
+  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-flash-lite-latest",
+  "gemini-flash-latest",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
+];
+const MAX_ROUNDS = 2;
+const TOTAL_BUDGET_MS = 25000; // ปลั๊กอิน WordPress รอ 30 วิ → จบก่อนนั้น
+const PER_CALL_MS = 9000;
+
+async function callGemini(body, dream, env, req) {
+  // ลำดับ: GEMINI_MODEL (ถ้าตั้ง) → รุ่นที่เพิ่งใช้ได้ → ที่เหลือ
+  const lastGood = await env.DREAM_KV.get("gemini-last-good").catch(() => null);
+  const first = [env.GEMINI_MODEL, lastGood].filter(Boolean);
+  const models = [...new Set([...first, ...FALLBACK_MODELS])];
+  const dead = new Set();
+
+  const started = Date.now();
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    for (const model of models) {
+      if (dead.has(model)) continue;
+      const left = TOTAL_BUDGET_MS - (Date.now() - started);
+      if (left < 2000) return null;
+
+      try {
+        const res = await fetch(
+          "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_KEY },
+            body,
+            signal: AbortSignal.timeout(Math.min(PER_CALL_MS, left)),
+          }
+        );
+
+        if (!res.ok) {
+          const errText = (await res.text()).slice(0, 300);
+          console.log("GEMINI_ERR", round, model, res.status, req.cf?.colo, errText);
+          // key ผิด / Worker อยู่ประเทศที่ไม่รองรับ → ทุกรุ่นพังเหมือนกัน หยุดเลย
+          if (res.status === 403 || (res.status === 400 && /location/i.test(errText))) return null;
+          // รุ่นนี้ใช้ไม่ได้ → ตัดทิ้ง
+          if (res.status === 400 || res.status === 404) dead.add(model);
+          // 429 / 5xx → ไปรุ่นถัดไป
+          continue;
+        }
+
+        const data = await res.json();
+        const raw = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+        const result = sanitize(raw, dream);
+        if (result) {
+          if (model !== lastGood) {
+            await env.DREAM_KV.put("gemini-last-good", model, { expirationTtl: 600 }).catch(() => {});
+          }
+          console.log("GEMINI_OK", round, model, req.cf?.colo, Date.now() - started + "ms");
+          return result;
+        }
+        console.log("GEMINI_BAD_JSON", model, data?.candidates?.[0]?.finishReason);
+      } catch (e) {
+        console.log("GEMINI_EXC", round, model, req.cf?.colo, String(e));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return null;
+}
+
+// ---------- debug ----------
+async function handleDebug(request, env, url) {
+  if (!env.DEBUG_KEY || url.searchParams.get("k") !== env.DEBUG_KEY) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  const model = url.searchParams.get("m") || env.GEMINI_MODEL || CONFIG.defaultModel;
+  const t0 = Date.now();
+  let status = 0, body = "";
+  try {
+    const r = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_KEY },
+        body: JSON.stringify({ contents: [{ parts: [{ text: "ตอบคำว่า ok" }] }] }),
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    status = r.status;
+    body = (await r.text()).slice(0, 600);
+  } catch (e) {
+    body = "EXCEPTION: " + String(e);
+  }
+  return new Response(
+    JSON.stringify({ colo: request.cf?.colo, country: request.cf?.country, model, status, ms: Date.now() - t0, body }, null, 2),
+    { headers: { "Content-Type": "application/json; charset=UTF-8", "Cache-Control": "no-store" } }
+  );
 }
 
 function buildPrompt(dream) {
